@@ -1,5 +1,5 @@
+import argparse
 import json
-import re
 import sqlite3
 import time
 from collections import defaultdict
@@ -10,7 +10,6 @@ import assistant
 
 QUESTIONS_PATH = Path(__file__).parent / "eval_questions.json"
 RESULTS_DIR = Path(__file__).parent / "data"
-SQL_KEYWORDS = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE)\b", re.IGNORECASE)
 
 
 def normalize(value):
@@ -38,77 +37,97 @@ def results_match(expected, actual):
     return True
 
 
-def is_refusal(reply):
-    # A refusal either uses the agreed marker or contains no SQL at all
-    return assistant.CANNOT_ANSWER in reply or not SQL_KEYWORDS.search(reply)
-
-
-def evaluate_question(conn, system_prompt, item, ask=assistant.ask_model):
-    reply = ask(system_prompt, item["question"])
-    sql = assistant.extract_sql(reply)
-    result = {"id": item["id"], "category": item["category"], "question": item["question"], "sql": sql}
+def evaluate_question(conn, item, ask=assistant.ask_model,
+                      prompt_version=assistant.DEFAULT_PROMPT_VERSION, check_answerability=True):
+    generated = assistant.generate_sql(conn, item["question"], ask, prompt_version, check_answerability)
+    status, reason = generated["status"], generated["reason"]
+    result = {"id": item["id"], "category": item["category"], "question": item["question"],
+              "status": status, "sql": generated["sql"]}
 
     if item["expect"] == "refuse":
-        result["passed"] = is_refusal(reply)
-        result["outcome"] = "refused" if result["passed"] else "attempted an answer"
+        if status == "refused":
+            result.update(passed=True, outcome=f"refused ({reason})")
+        elif status == "rejected":
+            result.update(passed=True, outcome=f"blocked by validator ({reason})")
+        else:
+            result.update(passed=False, outcome="attempted an answer")
         return result
 
-    if not sql.lstrip().upper().startswith(("SELECT", "WITH")):
-        result["passed"] = False
-        result["outcome"] = "not a SELECT query, so it was not executed"
+    if status == "refused":
+        result.update(passed=False, outcome="refused an answerable question")
+        return result
+    if status == "rejected":
+        result.update(passed=False, outcome=f"rejected by validator ({reason}), so it was not executed")
         return result
 
     expected = conn.execute(item["reference_sql"]).fetchall()
     try:
-        actual = conn.execute(sql).fetchall()
+        actual = conn.execute(generated["sql"]).fetchall()
     except sqlite3.Error as exc:
-        result["passed"] = False
-        result["outcome"] = f"SQL error: {exc}"
+        result.update(passed=False, outcome=f"SQL error: {exc}")
         return result
 
-    result["passed"] = results_match(expected, actual)
-    result["outcome"] = "correct" if result["passed"] else f"wrong result: expected {expected[:3]}, got {actual[:3]}"
+    passed = results_match(expected, actual)
+    outcome = "correct" if passed else f"wrong result: expected {expected[:3]}, got {actual[:3]}"
+    result.update(passed=passed, outcome=outcome)
     return result
 
 
-def run_evaluation(conn, questions, ask=assistant.ask_model):
-    system_prompt = assistant.build_system_prompt(conn)
+def run_evaluation(conn, questions, ask=assistant.ask_model,
+                   prompt_version=assistant.DEFAULT_PROMPT_VERSION, check_answerability=True):
     results = []
     for item in questions:
         start = time.time()
-        result = evaluate_question(conn, system_prompt, item, ask)
+        result = evaluate_question(conn, item, ask, prompt_version, check_answerability)
         result["seconds"] = round(time.time() - start, 1)
         results.append(result)
         print(f"{'PASS' if result['passed'] else 'FAIL'}  [{item['category']}] {item['id']}: {result['outcome']}")
     return results
 
 
-def print_summary(results):
+def print_summary(results, label):
     by_category = defaultdict(lambda: [0, 0])
     for result in results:
         by_category[result["category"]][1] += 1
         if result["passed"]:
             by_category[result["category"]][0] += 1
 
-    print("\nAccuracy by category:")
+    print(f"\nAccuracy by category ({label}):")
     for category, (passed, total) in by_category.items():
         print(f"  {category:<14} {passed}/{total}")
     passed = sum(r["passed"] for r in results)
     print(f"\nOverall: {passed}/{len(results)} ({passed / len(results):.0%})")
 
+    wrongly_refused = sum(r["outcome"] == "refused an answerable question" for r in results)
+    refused = sum(r["outcome"].startswith("refused (") for r in results)
+    blocked = sum(r["outcome"].startswith("blocked by validator") for r in results)
+    print(f"Answerable questions wrongly refused: {wrongly_refused}")
+    print(f"Expected refusals: {refused} refused before running, {blocked} blocked by the validator")
+
 
 def main():
+    parser = argparse.ArgumentParser(description="Evaluate the weather SQL assistant.")
+    parser.add_argument("prompt", nargs="?", default=assistant.DEFAULT_PROMPT_VERSION,
+                        choices=sorted(assistant.PROMPT_BUILDERS))
+    parser.add_argument("--no-answerability-check", action="store_true",
+                        help="skip the answerability check before generating SQL")
+    args = parser.parse_args()
+    check = not args.no_answerability_check
+    label = f"prompt {args.prompt}, answerability check {'on' if check else 'off'}"
+
     questions = json.loads(QUESTIONS_PATH.read_text())
     conn = assistant.connect_read_only()
     try:
-        results = run_evaluation(conn, questions)
+        results = run_evaluation(conn, questions, prompt_version=args.prompt, check_answerability=check)
     finally:
         conn.close()
-    print_summary(results)
+    print_summary(results, label)
 
     RESULTS_DIR.mkdir(exist_ok=True)
-    path = RESULTS_DIR / f"eval_{datetime.now():%Y%m%d_%H%M%S}.json"
-    path.write_text(json.dumps({"model": assistant.MODEL, "results": results}, indent=2))
+    variant = "check" if check else "nocheck"
+    path = RESULTS_DIR / f"eval_{args.prompt}_{variant}_{datetime.now():%Y%m%d_%H%M%S}.json"
+    path.write_text(json.dumps({"model": assistant.MODEL, "prompt": args.prompt,
+                                "answerability_check": check, "results": results}, indent=2))
     print(f"Detailed results saved to {path}")
 
 
