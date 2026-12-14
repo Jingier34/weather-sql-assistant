@@ -8,7 +8,7 @@ from pathlib import Path
 
 import assistant
 
-QUESTIONS_PATH = Path(__file__).parent / "eval_questions.json"
+DEFAULT_QUESTIONS_PATH = Path(__file__).parent / "eval_questions.json"
 RESULTS_DIR = Path(__file__).parent / "data"
 
 
@@ -38,7 +38,7 @@ def results_match(expected, actual):
 
 
 def evaluate_question(conn, item, ask=assistant.ask_model,
-                      prompt_version=assistant.DEFAULT_PROMPT_VERSION, check_answerability=True):
+                      prompt_version=assistant.DEFAULT_PROMPT_VERSION, check_answerability=False):
     generated = assistant.generate_sql(conn, item["question"], ask, prompt_version, check_answerability)
     status, reason = generated["status"], generated["reason"]
     result = {"id": item["id"], "category": item["category"], "question": item["question"],
@@ -74,7 +74,7 @@ def evaluate_question(conn, item, ask=assistant.ask_model,
 
 
 def run_evaluation(conn, questions, ask=assistant.ask_model,
-                   prompt_version=assistant.DEFAULT_PROMPT_VERSION, check_answerability=True):
+                   prompt_version=assistant.DEFAULT_PROMPT_VERSION, check_answerability=False):
     results = []
     for item in questions:
         start = time.time()
@@ -109,13 +109,15 @@ def main():
     parser = argparse.ArgumentParser(description="Evaluate the weather SQL assistant.")
     parser.add_argument("prompt", nargs="?", default=assistant.DEFAULT_PROMPT_VERSION,
                         choices=sorted(assistant.PROMPT_BUILDERS))
-    parser.add_argument("--no-answerability-check", action="store_true",
-                        help="skip the answerability check before generating SQL")
+    parser.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS_PATH,
+                        help="JSON file of evaluation questions")
+    parser.add_argument("--answerability-check", action="store_true",
+                        help="ask the model whether each question is answerable before generating SQL")
     args = parser.parse_args()
-    check = not args.no_answerability_check
-    label = f"prompt {args.prompt}, answerability check {'on' if check else 'off'}"
+    check = args.answerability_check
+    label = f"{args.questions.name}, prompt {args.prompt}, answerability check {'on' if check else 'off'}"
 
-    questions = json.loads(QUESTIONS_PATH.read_text())
+    questions = json.loads(args.questions.read_text())
     conn = assistant.connect_read_only()
     try:
         results = run_evaluation(conn, questions, prompt_version=args.prompt, check_answerability=check)
@@ -125,8 +127,8 @@ def main():
 
     RESULTS_DIR.mkdir(exist_ok=True)
     variant = "check" if check else "nocheck"
-    path = RESULTS_DIR / f"eval_{args.prompt}_{variant}_{datetime.now():%Y%m%d_%H%M%S}.json"
-    path.write_text(json.dumps({"model": assistant.MODEL, "prompt": args.prompt,
+    path = RESULTS_DIR / f"eval_{args.questions.stem}_{args.prompt}_{variant}_{datetime.now():%Y%m%d_%H%M%S}.json"
+    path.write_text(json.dumps({"model": assistant.MODEL, "questions": args.questions.name, "prompt": args.prompt,
                                 "answerability_check": check, "results": results}, indent=2))
     print(f"Detailed results saved to {path}")
 

@@ -169,8 +169,9 @@ def validate_sql(sql):
     return None
 
 
-def generate_sql(conn, question, ask=ask_model, prompt_version=DEFAULT_PROMPT_VERSION, check_answerability=True):
-    """Answerability check, SQL generation, date anchoring, then validation.
+# The answerability check is off by default: in evaluation it refused four answerable questions to catch one
+def generate_sql(conn, question, ask=ask_model, prompt_version=DEFAULT_PROMPT_VERSION, check_answerability=False):
+    """Optional answerability check, then SQL generation, date anchoring, and validation.
 
     Returns a dict whose status is "refused", "rejected", or "ok".
     """

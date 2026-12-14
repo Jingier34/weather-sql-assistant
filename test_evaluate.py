@@ -159,9 +159,19 @@ def test_unclear_reply_counts_as_answerable(conn):
 
 def test_unanswerable_question_skips_sql_generation(conn):
     calls = []
-    result = assistant.generate_sql(conn, "What was the humidity?", fake_model(reply_with("SELECT 1"), "NO", calls))
+    result = assistant.generate_sql(conn, "What was the humidity?", fake_model(reply_with("SELECT 1"), "NO", calls),
+                                    check_answerability=True)
     assert result["status"] == "refused"
     # Only the answerability check was asked; no SQL was generated
+    assert len(calls) == 1
+
+
+def test_answerability_check_is_off_by_default(conn):
+    calls = []
+    result = assistant.generate_sql(conn, "Which city was wettest?",
+                                    fake_model(reply_with("SELECT city FROM daily_weather"), calls=calls))
+    assert result["status"] == "ok"
+    # Only the SQL generation call was made
     assert len(calls) == 1
 
 
@@ -215,7 +225,8 @@ def test_refusing_an_answerable_question_fails(conn):
 
 
 def test_refusal_by_answerability_check_passes(conn):
-    result = evaluate.evaluate_question(conn, REFUSE_ITEM, fake_model(reply_with("SELECT 1"), answerable="NO"))
+    result = evaluate.evaluate_question(conn, REFUSE_ITEM, fake_model(reply_with("SELECT 1"), answerable="NO"),
+                                        check_answerability=True)
     assert result["passed"]
     assert result["outcome"].startswith("refused (")
 
