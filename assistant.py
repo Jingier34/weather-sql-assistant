@@ -1,5 +1,6 @@
 import re
 import sqlite3
+import time
 from pathlib import Path
 
 import requests
@@ -10,6 +11,8 @@ MODEL = "qwen2.5-coder:3b"
 DB_PATH = Path(__file__).resolve().parent.parent / "weather-pipeline" / "data" / "weather.db"
 CANNOT_ANSWER = "CANNOT_ANSWER"
 DEFAULT_PROMPT_VERSION = "v2"
+QUERY_TIMEOUT_SECONDS = 5
+MAX_RESULT_ROWS = 100
 
 FORBIDDEN_KEYWORDS = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM)\b", re.IGNORECASE
@@ -188,3 +191,70 @@ def generate_sql(conn, question, ask=ask_model, prompt_version=DEFAULT_PROMPT_VE
     if reason:
         return {"status": "rejected", "reason": reason, "reply": reply, "sql": sql}
     return {"status": "ok", "reason": None, "reply": reply, "sql": sql}
+
+
+def run_query(conn, sql, timeout_seconds=QUERY_TIMEOUT_SECONDS, max_rows=MAX_RESULT_ROWS):
+    """Run a validated query with a time limit. Returns column names, rows, and whether rows were cut off."""
+    deadline = time.monotonic() + timeout_seconds
+    # SQLite calls this handler while the query runs; returning a non-zero value aborts it
+    conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+    try:
+        cursor = conn.execute(sql)
+        columns = [description[0] for description in cursor.description]
+        rows = cursor.fetchmany(max_rows + 1)
+    finally:
+        conn.set_progress_handler(None, 1000)
+    return columns, rows[:max_rows], len(rows) > max_rows
+
+
+def build_answer_prompt():
+    return """You write a short answer to a question about weather data, using only the query results provided.
+Answer in one or two plain sentences. Give temperatures in degrees Celsius and precipitation in millimeters,
+rounded to one decimal place. Do not add any information that is not in the results."""
+
+
+def format_results(columns, rows, limit=20):
+    lines = [" | ".join(columns)]
+    lines += [" | ".join(str(value) for value in row) for row in rows[:limit]]
+    return "\n".join(lines)
+
+
+def has_data(rows):
+    return any(value is not None for row in rows for value in row)
+
+
+def answer_question(conn, question, ask=ask_model, prompt_version=DEFAULT_PROMPT_VERSION, check_answerability=False):
+    """Full pipeline: generate and check SQL, run it with a time limit, and explain the result in plain language.
+
+    Returns a dict with a status ("ok", "refused", "rejected", "error", or "no_data"),
+    the answer text, the SQL, and the result columns and rows.
+    """
+    generated = generate_sql(conn, question, ask, prompt_version, check_answerability)
+    result = {"status": generated["status"], "sql": generated["sql"], "columns": [], "rows": [], "truncated": False}
+
+    if generated["status"] == "refused":
+        result["answer"] = (
+            f"I can only answer questions about daily high and low temperatures and precipitation "
+            f"for {list_cities(conn)}, and I can't change the data."
+        )
+        return result
+    if generated["status"] == "rejected":
+        result["answer"] = f"I couldn't run a safe query for that ({generated['reason']}). I can only read the data."
+        return result
+
+    try:
+        columns, rows, truncated = run_query(conn, generated["sql"])
+    except sqlite3.Error as exc:
+        result.update(status="error", answer=f"The generated query failed to run ({exc}). Try rephrasing the question.")
+        return result
+
+    result.update(columns=columns, rows=rows, truncated=truncated)
+    if not has_data(rows):
+        # Empty or all-null results are reported directly, so the model has no chance to invent an answer
+        result.update(status="no_data", answer="The query found no data for that question. "
+                                               "The city or time period may not be in the data.")
+        return result
+
+    summary = ask(build_answer_prompt(), f"Question: {question}\n\nQuery results:\n{format_results(columns, rows)}")
+    result["answer"] = summary.strip()
+    return result
