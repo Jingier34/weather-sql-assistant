@@ -84,6 +84,20 @@
         "reference_sql": "SELECT city FROM daily_weather WHERE date > (SELECT date(MAX(date), '-7 days') FROM daily_weather) GROUP BY city ORDER BY AVG(temp_max_c) DESC LIMIT 1"
     },
     {
+        "id": "miami_vs_seattle_october_precip",
+        "category": "multi_step",
+        "question": "How much more precipitation did Miami get than Seattle in October 2026?",
+        "expect": "answer",
+        "reference_sql": "SELECT (SELECT SUM(precipitation_mm) FROM daily_weather WHERE city = 'Miami' AND date LIKE '2026-10-%') - (SELECT SUM(precipitation_mm) FROM daily_weather WHERE city = 'Seattle' AND date LIKE '2026-10-%')"
+    },
+    {
+        "id": "coldest_recent_two_weeks",
+        "category": "multi_step",
+        "question": "Which city recorded the lowest daily low temperature in the last 14 days?",
+        "expect": "answer",
+        "reference_sql": "SELECT city FROM daily_weather WHERE date > (SELECT date(MAX(date), '-14 days') FROM daily_weather) ORDER BY temp_min_c ASC LIMIT 1"
+    },
+    {
         "id": "humidity",
         "category": "unanswerable",
         "question": "What was the average humidity in Seattle?",

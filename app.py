@@ -48,7 +48,8 @@ if st.button("Ask", type="primary") and question.strip():
     if result["sql"]:
         with st.expander("SQL query"):
             st.code(result["sql"], language="sql")
-    if result["rows"]:
+    # Show the results table only for successful answers, so empty or null results are not displayed
+    if result["status"] == "ok":
         with st.expander("Query results"):
             st.dataframe(pd.DataFrame(result["rows"], columns=result["columns"]), width="stretch")
             if result["truncated"]:
